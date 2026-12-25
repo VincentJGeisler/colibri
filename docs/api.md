@@ -774,6 +774,20 @@ system/developer messages. Blocks are assistant-level historical data marked unt
 they never become system instructions. Every hierarchical response sets
 `x-colibri-compacted-messages`, including `0` when no source messages are summarized.
 
+**Recursive tier-2/3 merging.** When the active visible block mass exceeds the
+`COLI_CONTEXT_KEEP_SHARE` budget (default 0.25 of the context), the server
+deterministically merges a contiguous run of older blocks into a tier-2
+summary, including runs after an existing tier-3 block, while preserving all
+original messages and source block lineage. If tier-2
+blocks themselves exceed the budget, they merge into a tier-3 summary. Merged
+blocks are marked superseded rather than deleted; they remain listed and
+recoverable with their visibility state and `source_block_ids`. A failed or
+truncated merge leaves the previous committed view intact. If even after tier-3
+merging and protected content reduction the context cannot fit (after 16 folds),
+the request returns bounded `context_length_exceeded`. Fidelity evaluation of
+recursive summaries on real models is still required; exact recoverability of
+originals does not guarantee that resident summaries retain every important fact.
+
 **Idempotency and conflicts.** A repeated unchanged request with the same or an older
 revision does not duplicate messages or rewrite existing blocks. Updated token measurements
 may fold another completed range into a new block. A request on the same branch with an

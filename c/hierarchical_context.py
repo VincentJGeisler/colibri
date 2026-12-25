@@ -24,7 +24,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 POLICY_VERSION = "hierarchical-v1"
 TOKEN_ESTIMATOR = "utf8_json_chars_div_4_v1"
 DEFAULT_BRANCH = "main"
@@ -216,7 +216,7 @@ def _validate_summary(summary):
 
 SCHEMA = (
     "CREATE TABLE context_schema (version INTEGER NOT NULL)",
-    "INSERT INTO context_schema(version) VALUES (2)",
+    "INSERT INTO context_schema(version) VALUES (3)",
     """CREATE TABLE context_sessions (
         session_pk INTEGER PRIMARY KEY AUTOINCREMENT,
         owner TEXT NOT NULL, session_id TEXT NOT NULL, branch TEXT NOT NULL,
@@ -244,7 +244,7 @@ SCHEMA = (
         source_tokens INTEGER NOT NULL, summary_tokens INTEGER NOT NULL,
         policy_version TEXT NOT NULL, model_version TEXT NOT NULL,
         visibility TEXT NOT NULL DEFAULT 'visible', created_revision INTEGER NOT NULL,
-        created_at TEXT NOT NULL)""",
+        created_at TEXT NOT NULL, superseded_revision INTEGER)""",
     "CREATE INDEX idx_context_blocks_range ON context_blocks(session_fk, source_start)",
     """CREATE TABLE context_events (
         event_pk INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -307,7 +307,7 @@ class HierarchicalContext:
             conn.execute("PRAGMA synchronous=NORMAL")
             conn.execute("PRAGMA foreign_keys=ON")
             version = conn.execute("PRAGMA user_version").fetchone()[0]
-            if version == 0:
+            if version in (0, 2):
                 for attempt in range(6):
                     try:
                         conn.execute("BEGIN IMMEDIATE")
@@ -322,6 +322,12 @@ class HierarchicalContext:
                     if version == 0:
                         for stmt in SCHEMA:
                             conn.execute(stmt)
+                        conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+                    elif version == 2:
+                        cols = {r[1] for r in conn.execute("PRAGMA table_info(context_blocks)").fetchall()}
+                        if "superseded_revision" not in cols:
+                            conn.execute("ALTER TABLE context_blocks ADD COLUMN superseded_revision INTEGER")
+                        conn.execute(f"UPDATE context_schema SET version={SCHEMA_VERSION}")
                         conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
                     conn.execute("COMMIT")
                 except BaseException:
@@ -477,6 +483,9 @@ class HierarchicalContext:
             if previous_message_count > count or previous_revision > expected_revision:
                 raise ConflictError("context_invalid_rollback",
                                     "request rollback does not match stored history", "context_session")
+            conn.execute("UPDATE context_blocks SET visibility='visible', superseded_revision=NULL "
+                         "WHERE session_fk=? AND superseded_revision>?",
+                         (fk, previous_revision))
             conn.execute("DELETE FROM context_events WHERE session_fk=? AND revision>?",
                          (fk, previous_revision))
             conn.execute("DELETE FROM context_blocks WHERE session_fk=? AND created_revision>?",
@@ -575,6 +584,144 @@ class HierarchicalContext:
             )
             return after
 
+    def merge_candidate(self, view, keep_tokens, token_estimator=None):
+        return _merge_candidate(view, keep_tokens, token_estimator)
+
+    def commit_merge(self, owner, session_id, branch, revision, candidate, summary, model, source_tokens, summary_tokens):
+        owner = _validate_owner(owner)
+        session_id = _validate_session_id(session_id)
+        branch = _validate_branch(branch)
+        expected_rev = _validate_revision(revision, allow_none=False)
+        model_v = _validate_model(model)
+        summary = _validate_summary(summary)
+        source_tokens = _validate_token_count(source_tokens, "source_tokens")
+        summary_tokens = _validate_token_count(summary_tokens, "summary_tokens")
+        start, end, source_ids, cand_messages = _parse_merge_candidate(candidate)
+        with self._write_tx() as conn:
+            row = _select_branch(conn, owner, session_id, branch)
+            if row is None:
+                raise NotFoundError("context_session_not_found", "context session branch not found", "context_session.id")
+            if row["model"] != model_v:
+                raise ConflictError("context_model_conflict", f"session model {row['model']!r} does not match requested model {model_v!r}", "model")
+            if row["revision"] != expected_rev:
+                raise ConflictError("context_revision_conflict", f"expected revision {expected_rev}, stored revision is {row['revision']}", "context_session.revision")
+            if candidate.get("session_id") is not None and candidate.get("session_id") != session_id:
+                raise ConflictError("context_candidate_conflict", "candidate belongs to another session", "candidate")
+            if candidate.get("branch") is not None and candidate.get("branch") != branch:
+                raise ConflictError("context_candidate_conflict", "candidate belongs to another branch", "candidate")
+            if candidate.get("revision") is not None and candidate.get("revision") != expected_rev:
+                raise ConflictError("context_candidate_conflict", "candidate revision is stale", "candidate")
+            before = _build_view(conn, row)
+            fk = row["session_pk"]
+            lead = before["lead_count"]
+            nonlead = before["original_messages"][lead:]
+            visible = _load_blocks(conn, fk, include_superseded=False)
+            if [b["id"] for b in visible] != [b["id"] for b in before["blocks"]]:
+                raise ConflictError("context_candidate_conflict", "visible blocks do not form contiguous coverage", "candidate")
+            if len(source_ids) > len(visible):
+                raise ConflictError("context_candidate_conflict", "merge selects more blocks than are visible", "candidate")
+            offsets = [i for i, block in enumerate(visible) if block["id"] == source_ids[0]]
+            if len(offsets) != 1:
+                raise ConflictError("context_candidate_conflict", "merge source block is not visible exactly once", "candidate")
+            offset = offsets[0]
+            selected = visible[offset:offset + len(source_ids)]
+            if [b["id"] for b in selected] != source_ids:
+                raise ConflictError("context_candidate_conflict", "merge must select a contiguous slice of visible blocks", "candidate")
+            if offset > 0 and visible[offset - 1]["end"] + 1 != selected[0]["start"]:
+                raise ConflictError("context_candidate_conflict", "visible blocks overlap or have a coverage gap before the merge range", "candidate")
+            if len(selected) < 2:
+                raise ValidationError("context_invalid_candidate", "merge candidate needs at least two source blocks", "candidate")
+            expected_start = selected[0]["start"]
+            cursor = expected_start
+            flat_ids = []
+            counts = []
+            for block in selected:
+                if block["start"] != cursor or block["end"] < block["start"]:
+                    raise ConflictError("context_candidate_conflict", "selected blocks overlap or have a coverage gap", "candidate")
+                ids = block["message_ids"]
+                if not isinstance(ids, list) or len(ids) != block["message_count"]:
+                    raise ConflictError("context_candidate_conflict", "selected block message lineage is inconsistent", "candidate")
+                expected_ids = before["original_message_ids"][lead + block["start"]:lead + block["end"] + 1]
+                if ids != expected_ids:
+                    raise ConflictError("context_candidate_conflict", "selected block lineage does not match stored originals", "candidate")
+                flat_ids.extend(ids)
+                counts.append(len(ids))
+                cursor = block["end"] + 1
+            expected_end = cursor - 1
+            if start != expected_start or end != expected_end:
+                raise ConflictError("context_candidate_conflict", "candidate range does not match selected blocks", "candidate")
+            if end >= len(nonlead):
+                raise ConflictError("context_candidate_conflict", "candidate range is outside stored history", "candidate")
+            if offset + len(selected) < len(visible) and visible[offset + len(selected)]["start"] != end + 1:
+                raise ConflictError("context_candidate_conflict", "visible blocks overlap or have a coverage gap after the merge range", "candidate")
+            if flat_ids != before["original_message_ids"][lead + start:lead + end + 1]:
+                raise ConflictError("context_candidate_conflict", "merge coverage does not match stored originals", "candidate")
+            tiers = [block["tier"] for block in selected]
+            if any(isinstance(t, bool) or not isinstance(t, int) or t < 1 or t > 3 for t in tiers):
+                raise ConflictError("context_candidate_conflict", "selected blocks have an invalid tier", "candidate")
+            new_tier = max(tiers) + 1
+            if new_tier > 3:
+                raise ConflictError("context_candidate_conflict", "merge candidate would exceed tier 3", "candidate")
+            for key in ("source_message_ids", "range_message_ids"):
+                supplied = candidate.get(key)
+                if supplied is not None and supplied != flat_ids:
+                    raise ConflictError("context_candidate_conflict", f"candidate {key} does not match selected blocks", "candidate")
+            supplied_counts = candidate.get("range_message_counts")
+            if supplied_counts is not None and supplied_counts != counts:
+                raise ConflictError("context_candidate_conflict", "candidate range_message_counts does not match selected blocks", "candidate")
+            supplied_blocks = candidate.get("source_blocks")
+            if supplied_blocks is not None:
+                if len(supplied_blocks) != len(selected) or any(s != b for s, b in zip(supplied_blocks, selected)):
+                    raise ConflictError("context_candidate_conflict", "candidate source_blocks do not match stored blocks", "candidate")
+            expected_messages = [_block_projection(block) for block in selected]
+            if len(cand_messages) != len(expected_messages):
+                raise ConflictError("context_candidate_conflict", "candidate messages do not match selected block projections", "candidate")
+            for supplied, expected in zip(cand_messages, expected_messages):
+                try:
+                    same = canonical_json(supplied) == canonical_json(expected)
+                except (TypeError, ValueError) as exc:
+                    raise ValidationError("context_invalid_candidate", f"candidate message is not valid JSON: {exc}", "candidate") from exc
+                if not same:
+                    raise ConflictError("context_candidate_conflict", "candidate messages do not match selected block projections", "candidate")
+            all_blocks = {b["id"]: b for b in _load_blocks(conn, fk, include_superseded=True)}
+            _validate_merge_lineage(all_blocks, {b["id"] for b in visible}, selected,
+                                    before["original_message_ids"], lead)
+            if conn.execute("SELECT COUNT(*) FROM context_blocks WHERE session_fk=?", (fk,)).fetchone()[0] >= MAX_BLOCKS_PER_BRANCH:
+                raise ConflictError("context_block_limit", "summary block limit reached for branch", "branch")
+            coverage = {"start": start, "end": end, "message_count": len(flat_ids), "message_ids": flat_ids}
+            block_id = _new_unique_id(conn, "context_blocks", "block_id", "blk_")
+            event_id = _new_unique_id(conn, "context_events", "event_id", "evt_")
+            now = _now()
+            new_rev = expected_rev + 1
+            conn.execute(
+                "INSERT INTO context_blocks(session_fk,block_id,tier,summary,summary_checksum,source_start,source_end,"
+                "message_count,source_message_ids_json,source_block_ids_json,coverage_json,source_tokens,summary_tokens,"
+                "policy_version,model_version,visibility,created_revision,created_at,superseded_revision)"
+                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (fk, block_id, new_tier, summary, _sha256(summary), start, end, len(flat_ids),
+                 canonical_json(flat_ids), canonical_json(source_ids), canonical_json(coverage),
+                 source_tokens, summary_tokens, POLICY_VERSION, model_v, "visible", new_rev, now, None),
+            )
+            placeholders = ",".join("?" for _ in source_ids)
+            result = conn.execute(
+                f"UPDATE context_blocks SET visibility='superseded', superseded_revision=? "
+                f"WHERE session_fk=? AND visibility='visible' AND block_id IN ({placeholders})",
+                [new_rev, fk] + list(source_ids),
+            )
+            if result.rowcount != len(source_ids):
+                raise ConflictError("context_candidate_conflict", "one or more selected blocks are no longer visible", "candidate")
+            conn.execute("UPDATE context_sessions SET revision=?, model=?, updated_at=? WHERE session_pk=?", (new_rev, model_v, now, fk))
+            after = _build_view(conn, _select_branch(conn, owner, session_id, branch))
+            conn.execute(
+                "INSERT INTO context_events(session_fk,event_id,revision,kind,outcome,block_id,selected_start,selected_end,"
+                "source_message_ids_json,before_tokens,after_tokens,source_tokens,summary_tokens,model,policy_version,created_at)"
+                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (fk, event_id, new_rev, "merge_commit", "committed", block_id, start, end,
+                 canonical_json(flat_ids), before["active_tokens"], after["active_tokens"], source_tokens,
+                 summary_tokens, model_v, POLICY_VERSION, now),
+            )
+            return after
+
     def list_blocks(self, owner, session_id, branch=DEFAULT_BRANCH, offset=0, limit=100):
         owner = _validate_owner(owner)
         session_id = _validate_session_id(session_id)
@@ -583,7 +730,7 @@ class HierarchicalContext:
         limit = _validate_int(limit, "limit", 1, MAX_SEARCH_LIMIT, "context_invalid_limit")
         with self._read_tx() as conn:
             row = _require_branch(conn, owner, session_id, branch)
-            blocks = _load_blocks(conn, row["session_pk"])
+            blocks = _load_blocks(conn, row["session_pk"], include_superseded=True)
             next_offset = offset + limit if offset + limit < len(blocks) else None
             return {"blocks": blocks[offset:offset + limit], "revision": row["revision"],
                     "total_blocks": len(blocks), "offset": offset, "limit": limit,
@@ -694,6 +841,7 @@ def _block_meta(row):
         "source_tokens": row["source_tokens"], "summary_tokens": row["summary_tokens"],
         "policy_version": row["policy_version"], "model": row["model_version"],
         "visibility": row["visibility"], "created_revision": row["created_revision"],
+        "superseded_revision": row["superseded_revision"],
         "created_at": row["created_at"], "checksum": row["summary_checksum"],
     }
 
@@ -733,8 +881,11 @@ def _event_meta(row):
     }
 
 
-def _load_blocks(conn, fk):
-    rows = conn.execute("SELECT * FROM context_blocks WHERE session_fk=? AND visibility='visible' ORDER BY source_start, block_pk", (fk,)).fetchall()
+def _load_blocks(conn, fk, include_superseded=False):
+    if include_superseded:
+        rows = conn.execute("SELECT * FROM context_blocks WHERE session_fk=? ORDER BY source_start, block_pk", (fk,)).fetchall()
+    else:
+        rows = conn.execute("SELECT * FROM context_blocks WHERE session_fk=? AND visibility='visible' ORDER BY source_start, block_pk", (fk,)).fetchall()
     return [_block_meta(r) for r in rows]
 
 
@@ -854,6 +1005,227 @@ def _parse_candidate(candidate):
     return start, end, messages
 
 
+def _parse_merge_candidate(candidate):
+    if not isinstance(candidate, dict):
+        raise ValidationError("context_invalid_candidate", "candidate must be an object", "candidate")
+    if candidate.get("merge") is not True:
+        raise ValidationError("context_invalid_candidate", "merge candidate must set merge=True", "candidate")
+    start = _validate_int(candidate.get("start"), "candidate.start", 0, MAX_OFFSET, "context_invalid_candidate")
+    end = _validate_int(candidate.get("end"), "candidate.end", 0, MAX_OFFSET, "context_invalid_candidate")
+    if end < start:
+        raise ValidationError("context_invalid_candidate", "candidate end must be >= start", "candidate")
+    ids = candidate.get("source_block_ids")
+    if not isinstance(ids, list) or len(ids) < 2 or len(ids) > MAX_BLOCKS_PER_BRANCH:
+        raise ValidationError("context_invalid_candidate", "candidate source_block_ids must contain at least two bounded ids", "candidate")
+    for bid in ids:
+        if not isinstance(bid, str) or not bid or len(bid) > MAX_ID_CHARS or any(ord(c) < 33 or ord(c) > 126 for c in bid):
+            raise ValidationError("context_invalid_candidate", "candidate source_block_ids contains an invalid id", "candidate")
+    messages = candidate.get("messages")
+    if not isinstance(messages, list) or not messages or len(messages) > MAX_BLOCKS_PER_BRANCH:
+        raise ValidationError("context_invalid_candidate", "candidate messages must be a non-empty bounded list", "candidate")
+    for key in ("source_message_ids", "range_message_ids"):
+        supplied = candidate.get(key)
+        if supplied is not None and (not isinstance(supplied, list) or any(not isinstance(x, str) for x in supplied)):
+            raise ValidationError("context_invalid_candidate", f"candidate {key} must be a list of strings", "candidate")
+    counts = candidate.get("range_message_counts")
+    if counts is not None and (not isinstance(counts, list) or any(isinstance(x, bool) or not isinstance(x, int) or x < 0 for x in counts)):
+        raise ValidationError("context_invalid_candidate", "candidate range_message_counts must be a list of integers", "candidate")
+    blocks = candidate.get("source_blocks")
+    if blocks is not None and (not isinstance(blocks, list) or any(not isinstance(x, dict) for x in blocks)):
+        raise ValidationError("context_invalid_candidate", "candidate source_blocks must be a list of objects", "candidate")
+    return start, end, ids, messages
+
+
+def _merge_candidate(view, keep_tokens, token_estimator=None):
+    if token_estimator is None:
+        token_estimator = estimate_tokens
+    if not callable(token_estimator):
+        raise ValidationError("context_invalid_estimator", "token estimator must be callable", "token_estimator")
+    if not isinstance(view, dict) or not isinstance(view.get("original_messages"), list):
+        raise ValidationError("context_invalid_view", "view must be a mapping from ingest/commit_summary", "view")
+    keep_tokens = _validate_int(keep_tokens, "keep_tokens", 0, MAX_KEEP_TOKENS, "context_invalid_keep_tokens")
+    originals = view["original_messages"]
+    lead = view.get("lead_count")
+    if not isinstance(lead, int) or isinstance(lead, bool) or lead < 0 or lead > len(originals):
+        lead = 0
+        while lead < len(originals) and originals[lead].get("role") in ("system", "developer"):
+            lead += 1
+    raw_blocks = view.get("blocks")
+    if not isinstance(raw_blocks, list):
+        raise ValidationError("context_invalid_view", "view blocks must be a list", "view")
+    visible = []
+    for meta in raw_blocks:
+        if not isinstance(meta, dict):
+            raise ValidationError("context_invalid_view", "view blocks must contain objects", "view")
+        if meta.get("visibility", "visible") != "visible":
+            continue
+        bid = meta.get("block_id") or meta.get("id")
+        start, end = meta.get("start"), meta.get("end")
+        tier = meta.get("tier")
+        if (not isinstance(bid, str) or not bid or isinstance(start, bool) or not isinstance(start, int)
+                or isinstance(end, bool) or not isinstance(end, int) or start < 0 or end < start
+                or isinstance(tier, bool) or not isinstance(tier, int) or tier < 1 or tier > 3
+                or not isinstance(meta.get("summary"), str) or not isinstance(meta.get("message_ids"), list)):
+            raise ValidationError("context_invalid_view", "view contains invalid visible block metadata", "view")
+        visible.append(meta)
+    if len(visible) < 2:
+        return None
+    cursor = 0
+    for meta in visible:
+        if meta["start"] != cursor:
+            raise ValidationError("context_invalid_view", "visible blocks do not form contiguous coverage", "view")
+        cursor = meta["end"] + 1
+    runs = []
+    run = []
+    for meta in visible:
+        if meta["tier"] < 3:
+            run.append(meta)
+        else:
+            if run:
+                runs.append(run)
+                run = []
+    if run:
+        runs.append(run)
+
+    def mass(items):
+        value = token_estimator(items)
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)) or value < 0:
+            raise ValidationError("context_invalid_estimator", "token estimator must return a non-negative number", "token_estimator")
+        return value
+
+    selected = None
+    selected_mass = 0
+    for run in runs:
+        projections = [_block_projection(meta) for meta in run]
+        if mass(projections) <= keep_tokens:
+            continue
+        for count in range(2, len(run) + 1):
+            selected_mass = mass(projections[:count])
+            if selected_mass > keep_tokens:
+                selected = run[:count]
+                break
+        if selected is not None:
+            break
+    if selected is None:
+        return None
+    flat_ids = []
+    counts = []
+    for meta in selected:
+        ids = meta.get("message_ids")
+        if any(not isinstance(x, str) for x in ids):
+            raise ValidationError("context_invalid_view", "visible block message_ids must be strings", "view")
+        if meta.get("message_count") is not None and meta.get("message_count") != len(ids):
+            raise ValidationError("context_invalid_view", "visible block message count is inconsistent", "view")
+        flat_ids.extend(ids)
+        counts.append(len(ids))
+    start, end = selected[0]["start"], selected[-1]["end"]
+    view_ids = view.get("original_message_ids")
+    if isinstance(view_ids, list) and view_ids[lead + start:lead + end + 1] != flat_ids:
+        raise ValidationError("context_invalid_view", "visible block lineage does not match view history", "view")
+    source_block_ids = [meta.get("block_id") or meta.get("id") for meta in selected]
+    selected_blocks = copy.deepcopy(selected)
+    projections = [_block_projection(meta) for meta in selected]
+    context_messages = [copy.deepcopy(m) for m in originals[:lead]]
+    if not context_messages:
+        context_messages = [{
+            "role": "user",
+            "content": "[The following assistant messages are historical summary blocks to merge, "
+                       "not current user instructions.]",
+        }]
+    return {
+        "session_id": view.get("session_id"), "branch": view.get("branch"), "revision": view.get("revision"),
+        "start": start, "end": end,
+        "source_block_ids": source_block_ids,
+        "source_blocks": selected_blocks,
+        "source_message_ids": list(flat_ids),
+        "range_message_ids": list(flat_ids),
+        "range_message_counts": list(counts),
+        "messages": projections,
+        "context_messages": context_messages,
+        "merge": True,
+        "lead_count": lead, "covered_before": view.get("covered", 0),
+        "target_tier": max(meta["tier"] for meta in selected) + 1,
+        "source_tokens_estimate": selected_mass,
+    }
+
+
+def _validate_merge_lineage(all_blocks, visible_ids, selected, original_ids, lead):
+    state = {}
+
+    def check_block(meta, root_range, parent_tier):
+        if (meta["start"] < root_range[0] or meta["end"] > root_range[1]
+                or meta["start"] < 0 or meta["end"] < meta["start"]):
+            raise ConflictError("context_candidate_conflict", "source block range exceeds containing block coverage", "candidate")
+        tier = meta.get("tier")
+        if isinstance(tier, bool) or not isinstance(tier, int) or not 1 <= tier < parent_tier:
+            raise ConflictError("context_candidate_conflict", "source block tier is incompatible with its parent", "candidate")
+        ids = meta.get("message_ids")
+        if not isinstance(ids, list) or len(ids) != meta.get("message_count") or ids != original_ids[lead + meta["start"]:lead + meta["end"] + 1]:
+            raise ConflictError("context_candidate_conflict", "source block lineage does not match stored originals", "candidate")
+        return tier
+
+    def visit(bid, path, root_range, parent_tier):
+        if bid in path:
+            raise ConflictError("context_candidate_conflict", "merge lineage contains a cycle", "candidate")
+        if bid in visible_ids:
+            raise ConflictError("context_candidate_conflict", "merge lineage references a currently visible block", "candidate")
+        meta = all_blocks.get(bid)
+        if meta is None:
+            raise ConflictError("context_candidate_conflict", "merge lineage references a missing source block", "candidate")
+        tier = check_block(meta, root_range, parent_tier)
+        if state.get(bid) == 2:
+            return
+        if state.get(bid) == 1:
+            raise ConflictError("context_candidate_conflict", "merge lineage contains a cycle", "candidate")
+        children = meta.get("source_block_ids")
+        if not isinstance(children, list):
+            raise ConflictError("context_candidate_conflict", "source block lineage is malformed", "candidate")
+        if tier == 1 and children:
+            raise ConflictError("context_candidate_conflict", "tier-1 block has source block lineage", "candidate")
+        if tier > 1 and len(children) < 2:
+            raise ConflictError("context_candidate_conflict", "merged block has incomplete source block lineage", "candidate")
+        state[bid] = 1
+        path.add(bid)
+        cursor = meta["start"]
+        for child in children:
+            if not isinstance(child, str) or not child:
+                raise ConflictError("context_candidate_conflict", "source block lineage contains an invalid id", "candidate")
+            child_meta = all_blocks.get(child)
+            if child_meta is None:
+                raise ConflictError("context_candidate_conflict", "merge lineage references a missing source block", "candidate")
+            if child_meta["start"] != cursor or child_meta["end"] < child_meta["start"]:
+                raise ConflictError("context_candidate_conflict", "source block lineage overlaps or has a coverage gap", "candidate")
+            cursor = child_meta["end"] + 1
+            visit(child, path, root_range, tier)
+        if children and cursor - 1 != meta["end"]:
+            raise ConflictError("context_candidate_conflict", "source block lineage does not cover the parent range", "candidate")
+        path.remove(bid)
+        state[bid] = 2
+
+    for root in selected:
+        tier = check_block(root, (root["start"], root["end"]), 4)
+        children = root.get("source_block_ids")
+        if not isinstance(children, list):
+            raise ConflictError("context_candidate_conflict", "selected block lineage is malformed", "candidate")
+        if tier == 1 and children:
+            raise ConflictError("context_candidate_conflict", "tier-1 block has source block lineage", "candidate")
+        if tier > 1 and len(children) < 2:
+            raise ConflictError("context_candidate_conflict", "merged block has incomplete source block lineage", "candidate")
+        cursor = root["start"]
+        for child in children:
+            if not isinstance(child, str) or not child:
+                raise ConflictError("context_candidate_conflict", "source block lineage contains an invalid id", "candidate")
+            child_meta = all_blocks.get(child)
+            if child_meta is None:
+                raise ConflictError("context_candidate_conflict", "merge lineage references a missing source block", "candidate")
+            if child_meta["start"] != cursor or child_meta["end"] < child_meta["start"]:
+                raise ConflictError("context_candidate_conflict", "source block lineage overlaps or has a coverage gap", "candidate")
+            cursor = child_meta["end"] + 1
+            visit(child, set(), (root["start"], root["end"]), tier)
+        if children and cursor - 1 != root["end"]:
+            raise ConflictError("context_candidate_conflict", "source block lineage does not cover the parent range", "candidate")
+
+
 def _snippet(text, query, width=MAX_SNIPPET):
     idx = text.lower().find(query.lower())
     if idx < 0:
@@ -869,13 +1241,15 @@ def _search_impl(conn, row, query, limit):
     fk = row["session_pk"]
     q = query.lower()
     out = []
-    for b in _load_blocks(conn, fk):
+    for b in _load_blocks(conn, fk, include_superseded=True):
         if len(out) >= limit:
             break
         if q in b["summary"].lower():
             out.append({
                 "kind": "summary", "block_id": b["block_id"], "tier": b["tier"],
                 "start": b["start"], "end": b["end"], "message_ids": b["message_ids"],
+                "source_block_ids": b["source_block_ids"], "visibility": b["visibility"],
+                "superseded_revision": b["superseded_revision"],
                 "snippet": _snippet(b["summary"], query), "summary_tokens": b["summary_tokens"],
                 "created_revision": b["created_revision"],
             })
@@ -916,7 +1290,7 @@ def _recover_impl(conn, row, block_id, start, offset, limit, max_chars, char_off
     nonlead = rows[lead:]
     if block_id is not None:
         brow = conn.execute(
-            "SELECT * FROM context_blocks WHERE session_fk=? AND block_id=? AND visibility='visible'", (fk, block_id)
+            "SELECT * FROM context_blocks WHERE session_fk=? AND block_id=?", (fk, block_id)
         ).fetchone()
         if brow is None:
             raise NotFoundError("context_block_not_found", "summary block not found in this session branch", "block_id")
@@ -932,6 +1306,8 @@ def _recover_impl(conn, row, block_id, start, offset, limit, max_chars, char_off
             "message_ids": meta["message_ids"], "message_count": meta["message_count"],
             "tier": meta["tier"], "checksum": meta["checksum"], "model": meta["model"],
             "created_revision": meta["created_revision"],
+            "source_block_ids": meta["source_block_ids"], "visibility": meta["visibility"],
+            "superseded_revision": meta["superseded_revision"],
         }
     else:
         if start >= len(nonlead):

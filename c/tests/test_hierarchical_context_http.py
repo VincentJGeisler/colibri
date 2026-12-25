@@ -37,7 +37,9 @@ class ContextEngine:
         if self.fail_after_accept and on_accept is not None:
             raise gateway.APIError(500, "engine failed after ACCEPT", code="engine_error",
                                    error_type="server_error")
-        if gateway.HIERARCHICAL_COMPACT_ASK.split("{words}")[0] in prompt:
+        if gateway.HIERARCHICAL_MERGE_ASK.split("{words}")[0] in prompt:
+            text = "" if self.empty_summary else "Merged higher-tier summary."
+        elif gateway.HIERARCHICAL_COMPACT_ASK.split("{words}")[0] in prompt:
             text = "" if self.empty_summary else SUMMARY
         elif "forced_side_effect" in prompt:
             text = "<tool_call>forced_side_effect</tool_call>"
@@ -138,10 +140,28 @@ class HierarchicalContextHTTPTest(unittest.TestCase):
             "GET", "/v1/context/sessions/persist/search?q=Topic+0&branch=main")
         self.assertTrue(found["results"])
 
+    def test_recursive_merge_preserves_superseded_recovery(self):
+        os.environ["COLI_CONTEXT_KEEP_SHARE"] = "0.1"
+        _status, _headers, reply = self.chat("tiers", conversation(12))
+        blocks = reply["compaction"]["blocks"]
+        self.assertTrue(any(block["tier"] >= 2 for block in blocks), blocks)
+        _status, _headers, listed = self.request(
+            "GET", "/v1/context/sessions/tiers/blocks?branch=main&limit=100")
+        superseded = [block for block in listed["blocks"]
+                      if block["visibility"] == "superseded"]
+        self.assertTrue(superseded)
+        self.assertTrue(any(block["source_block_ids"] for block in listed["blocks"]))
+        _status, _headers, recovered = self.request("POST", "/v1/context/recovery", {
+            "model": "test-model", "context_session": {"id": "tiers", "branch": "main"},
+            "block_id": superseded[0]["id"], "limit": 1})
+        self.assertEqual(recovered["provenance"]["visibility"], "superseded")
+        self.assertEqual(recovered["messages"][0]["message"], conversation(12)[1])
+
     def test_no_system_history_compacts_with_a_strict_leading_role_template(self):
         gateway.CHAT_FLAVOR = "mistral_large4"
-        _status, _headers, reply = self.chat("no-system", conversation(6)[1:])
-        self.assertTrue(reply["compaction"]["blocks"])
+        os.environ["COLI_CONTEXT_KEEP_SHARE"] = "0.1"
+        _status, _headers, reply = self.chat("no-system", conversation(12)[1:])
+        self.assertTrue(any(block["tier"] >= 2 for block in reply["compaction"]["blocks"]))
         self.assertEqual(reply["choices"][0]["message"]["content"], "Noted, turn answered.")
 
     def test_summary_ignores_forced_client_tools(self):

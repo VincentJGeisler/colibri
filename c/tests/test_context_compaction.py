@@ -137,6 +137,23 @@ class CompactionPiecesTest(unittest.TestCase):
         self.assertEqual((half["end"], half["end_seq"]), (5, 9))
         self.assertEqual(half["range_message_ids"], [0, 1])
 
+    def test_merge_halving_keeps_whole_source_blocks_and_lineage(self):
+        blocks = [{"id": "a", "end": 3}, {"id": "b", "end": 7}, {"id": "c", "end": 9}]
+        candidate = {"merge": True, "start": 0, "end": 9,
+                     "messages": [turn("assistant", "A"), turn("assistant", "B"),
+                                  turn("assistant", "C")],
+                     "source_blocks": blocks, "source_block_ids": ["a", "b", "c"],
+                     "range_message_ids": list(range(10)), "range_message_counts": [4, 4, 2]}
+        half = gateway.hierarchical_candidate_half(candidate)
+        self.assertEqual(half["source_block_ids"], ["a", "b"])
+        self.assertEqual(half["range_message_ids"], list(range(8)))
+        self.assertEqual(half["range_message_counts"], [4, 4])
+        self.assertEqual(half["end"], 7)
+        self.assertIsNone(gateway.hierarchical_candidate_half(
+            dict(candidate, messages=[turn("assistant", "A")])))
+        self.assertIsNone(gateway.hierarchical_candidate_half(
+            dict(candidate, messages=[turn("assistant", "A"), turn("assistant", "B")])))
+
     def test_the_engine_error_carries_its_numbers(self):
         error = gateway._engine_error(
             ["CONTEXT_EXCEEDED", "prompt_tokens=9000", "requested=64", "capacity=8192"], "")
