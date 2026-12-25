@@ -57,6 +57,11 @@ class InstallClosure(unittest.TestCase):
         self.assertEqual(reached - installed, set(),
                          "reached by the launcher but missing from `make install`")
 
+    def test_slim_image_contains_the_hierarchical_context_store(self):
+        dockerfile = (HERE.parent / "docker" / "Dockerfile.slim").read_text(encoding="utf-8")
+        copies = [line for line in dockerfile.splitlines() if line.startswith("COPY c/")]
+        self.assertTrue(any("c/hierarchical_context.py" in line for line in copies))
+
     @unittest.skipIf(sys.platform == "win32", "symlinks need privileges on Windows")
     def test_launcher_resolves_a_merged_usr_alias(self):
         with tempfile.TemporaryDirectory() as tmp:

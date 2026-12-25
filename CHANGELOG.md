@@ -7,6 +7,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ### New
 
+- **Recoverable hierarchical context compression** (`context_compaction: "hierarchical"`):
+  opt-in durable SQLite sessions keep exact original messages, revisioned branches and
+  incremental summary blocks with bounded search/recovery, streaming metadata, retention
+  deletion, and restart-safe lineage. Existing `auto` and `off` modes are unchanged.
+
 - **Kimi K3.1 Pro** (`coli pull kimi-k3.1-pro`): the checkpoint as it ships, on the Kimi K3
   engine. K3.1 is K3's weights plus DeepSeek Sparse Attention on its 24 gated MLA layers: a
   token whose context passes 2048 positions attends to the 2048 its indexer picks, and up to

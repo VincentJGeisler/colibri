@@ -150,6 +150,13 @@ Run directly (or via `coli serve`). OpenAI-compatible `/v1/chat/completions`.
 | `--queue-timeout` | `$COLI_QUEUE_TIMEOUT` or `300` | Request queue timeout (s). |
 | `--kv-slots` | `$COLI_KV_SLOTS` or `1` | KV conversation slots. |
 
+**Hierarchical context compression environment variables**
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `COLI_CONTEXT_DB` | `~/.colibri/context.db` | SQLite path for the durable hierarchical context store. Stores sessions, original messages, summary blocks, and compaction events. Originals are authoritative; summaries are derived. Set to a writable path when multiple servers or tests need separate stores. |
+| `COLI_CONTEXT_KEEP_SHARE` | `0.25` (float, 0 < x ≤ 1) | Fraction of context reserved for recent verbatim messages when projecting the bounded context. Smaller values summarize more aggressively; larger values keep more recent history verbatim. |
+
 Tool calling is supported by GLM, DeepSeek V4, Kimi K3, Qwen3.6, and Qwen3.8; Inkling rejects active tool declarations and choices explicitly, and OLMoE does too unless `COLI_TOOL_FALLBACK=1`. See the [per-engine API matrix](api.md#tool-calling-support). The opt-in `COLI_TOOL_SALVAGE=1` env var recovers malformed GLM int4 tool calls; V4 uses its native DSML parser. Engine-specific runtime variables are listed in [ENVIRONMENT.md](ENVIRONMENT.md); the server passes the environment through to the selected engine.
 
 ---

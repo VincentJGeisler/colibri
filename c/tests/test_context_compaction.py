@@ -112,9 +112,30 @@ class CompactionPiecesTest(unittest.TestCase):
     def test_the_opt_in(self):
         self.assertTrue(gateway.compaction_requested({"context_compaction": "auto"}))
         self.assertFalse(gateway.compaction_requested({"context_compaction": "off"}))
+        self.assertFalse(gateway.compaction_requested({"context_compaction": "hierarchical"}))
         self.assertFalse(gateway.compaction_requested({}))
+        self.assertEqual(gateway.hierarchical_session({
+            "context_compaction": "hierarchical", "context_session": {"id": "session-1"}}),
+            {"id": "session-1", "branch": "main", "revision": 0})
+        self.assertIsNone(gateway.hierarchical_session({"context_compaction": "auto"}))
         with self.assertRaises(gateway.APIError):
             gateway.compaction_requested({"context_compaction": "always"})
+        for session in (None, {}, {"id": ""}, {"id": "s", "revision": -1},
+                        {"id": "s", "revision": True}, {"id": "s", "branch": ""}):
+            with self.subTest(session=session), self.assertRaises(gateway.APIError):
+                gateway.hierarchical_session({"context_compaction": "hierarchical",
+                                              "context_session": session})
+
+    def test_hierarchical_halving_falls_back_to_an_earlier_complete_turn(self):
+        messages = [turn("user", "first"), turn("assistant", "answer"),
+                    turn("user", "second"), turn("tool", "one"),
+                    turn("tool", "two"), turn("assistant", "done")]
+        candidate = {"start": 4, "end": 9, "start_seq": 8, "end_seq": 13,
+                     "messages": messages, "range_message_ids": list(range(6))}
+        half = gateway.hierarchical_candidate_half(candidate)
+        self.assertEqual(half["messages"], messages[:2])
+        self.assertEqual((half["end"], half["end_seq"]), (5, 9))
+        self.assertEqual(half["range_message_ids"], [0, 1])
 
     def test_the_engine_error_carries_its_numbers(self):
         error = gateway._engine_error(

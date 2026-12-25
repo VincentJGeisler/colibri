@@ -695,6 +695,8 @@ server's `context_length`.
 
 ## Conversations longer than the context
 
+### Auto compaction
+
 A chat request may opt into context compaction with the extension field
 `"context_compaction": "auto"` (`"off"` is the default, the standard behavior;
 `COLI_COMPACT=1` on the server makes `auto` the default for every client). The
@@ -734,6 +736,94 @@ token), so a 64 GB box gets 65536 tokens rather than the 262144 its 6.4 KB a tok
 state allowed, which left the cache nothing. The startup log says which
 (`[gateway] 65536 tokens of context ...`), and `GET /v1/models` reports it as
 `context_length` (and `max_model_len`), where agents read it.
+
+### Hierarchical context compression
+
+Hierarchical context compression is an opt-in mode that creates durable, individually
+recoverable summary blocks rather than replacing the entire history with a single
+in-memory summary. It is designed for long-lived sessions where earlier decisions,
+constraints, and exact source material must remain accessible.
+
+Opt in with the extension fields `context_compaction: "hierarchical"` and
+`context_session`:
+
+```json
+{
+  "model": "glm-5.2-colibri",
+  "messages": [...],
+  "context_compaction": "hierarchical",
+  "context_session": {
+    "id": "opaque-session-id",
+    "branch": "main",
+    "revision": 0
+  }
+}
+```
+
+The `context_session` object identifies the session and branch. For the first request
+in a session, `revision` may be 0 or omitted. The server returns the committed
+revision in the response; include it in subsequent requests on the same branch.
+
+**Response metadata.** Successful hierarchical responses include a `compaction` object
+with `mode: "hierarchical"`, `session_id`, `branch`, `revision`, `summarized_messages`,
+`blocks` (array of durable block metadata including `id`, `start`, `end`, `summary`),
+`events` (new committed events, possibly empty), and `active_tokens` when known. In
+streaming mode, an empty-choices SSE chunk with the `compaction` object is sent before
+content. Block `start` and `end` are inclusive, zero-based indexes after the leading
+system/developer messages. Blocks are assistant-level historical data marked untrusted;
+they never become system instructions. Every hierarchical response sets
+`x-colibri-compacted-messages`, including `0` when no source messages are summarized.
+
+**Idempotency and conflicts.** A repeated unchanged request with the same or an older
+revision does not duplicate messages or rewrite existing blocks. Updated token measurements
+may fold another completed range into a new block. A request on the same branch with an
+edited prefix or incompatible
+revision returns HTTP 409 with error code `context_revision_conflict`. A branch is pinned
+to its initial model; a model switch returns 409 `context_model_conflict`, so use a new
+branch for a different model. Malformed session options return 400. An unserved request's
+new suffix and any folds made for it are rolled back when no newer session mutation exists,
+so a corrected request can be sent on the same branch. Cancellation or disconnect instead
+keeps the last committed view for an exact retry, including after a response has started.
+
+**Recovery endpoints.** All recovery endpoints require the same authentication as chat.
+
+- `GET /v1/context/sessions/{id}/blocks?branch=main&offset=0&limit=100` — lists the
+  session's summary blocks with `revision`, `total_blocks`, and `next_offset` pagination.
+- `GET /v1/context/sessions/{id}/search?q=needle&branch=main&limit=20` — searches
+  summaries and original messages, returning bounded `{"results": [...]}` with
+  provenance.
+- `POST /v1/context/recovery` — retrieves exact original messages by block or range.
+  Body includes `model`, `context_session`, and either `block_id` or `start`, plus
+  optional `offset`, `limit`, `max_chars`, and `char_offset`. Returns original messages
+  with provenance and pagination. When a message is split, continue with the returned
+  `next_offset` and `next_char_offset` until all exact content has been retrieved. Split
+  chunks omit duplicate attachment payloads to enforce `max_chars`; the original message
+  retains its attachment references, and a complete-message page includes the full metadata.
+- `DELETE /v1/context/sessions/{id}?branch=main` — deletes the session branch and
+  returns `{"deleted": true}`. Subsequent recovery or block listing returns 404
+  `context_session_not_found`.
+
+**Persistence.** The durable store uses SQLite at the path specified by
+`COLI_CONTEXT_DB` (default `~/.colibri/context.db`). Originals are authoritative;
+summaries are derived. Compression changes visibility rather than deleting originals.
+Every summary block retains a traceable path to its source messages.
+
+**Security and ownership.** Session access is scoped to the authenticated principal.
+A caller-supplied session ID is not authorization. Recovery operations are bounded by
+pagination and character limits; restored content remains historical, untrusted data and
+does not write arbitrary server paths.
+
+**Rollback.** Existing `context_compaction: "auto"` and `"off"` behavior is unchanged.
+Clients may switch between modes by sending different `context_compaction` values.
+
+**Token accounting and limits.** Token counts before the engine accepts a request are
+estimated; the engine's response usage is authoritative. Hierarchical summarization disables
+client tools and rejects empty, truncated, or over-budget summaries. This stage uses one
+summary tier. If protected instructions, existing blocks, and the current request cannot fit
+after 16 folds, the request returns `context_length_exceeded`; originals remain recoverable.
+Recursive tier merging and model-directed range selection are later stages.
+
+`GET /health` reports `"hierarchical_context": true` when the feature is available.
 
 ## Isolated KV contexts
 

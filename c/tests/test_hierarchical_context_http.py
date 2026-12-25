@@ -1,0 +1,249 @@
+import json
+import os
+import tempfile
+import threading
+import unittest
+import urllib.error
+import urllib.request
+from pathlib import Path
+from unittest.mock import patch
+
+import openai_server as gateway
+
+
+SUMMARY = "Recovered decision: keep exact topic identifiers."
+CAPACITY = 700
+
+
+class ContextEngine:
+    def __init__(self):
+        self.prompts = []
+        self.empty_summary = False
+        self.length_limited_summary = False
+        self.fail_after_accept = False
+
+    def generate(self, prompt, maximum, temperature, top_p, on_text, cache_slot=0,
+                 cancelled=None, grammar=None, stopped=None, on_accept=None, **kwargs):
+        tokens = (len(prompt.encode()) + 3) // 4
+        self.prompts.append(prompt)
+        if tokens >= CAPACITY:
+            error = gateway.APIError(
+                400, f"CONTEXT_EXCEEDED prompt_tokens={tokens} capacity={CAPACITY}",
+                "messages", "context_length_exceeded")
+            error.context = (tokens, CAPACITY)
+            raise error
+        if on_accept:
+            on_accept({"prompt_tokens": tokens})
+        if self.fail_after_accept and on_accept is not None:
+            raise gateway.APIError(500, "engine failed after ACCEPT", code="engine_error",
+                                   error_type="server_error")
+        if gateway.HIERARCHICAL_COMPACT_ASK.split("{words}")[0] in prompt:
+            text = "" if self.empty_summary else SUMMARY
+        elif "forced_side_effect" in prompt:
+            text = "<tool_call>forced_side_effect</tool_call>"
+        else:
+            text = "Noted, turn answered."
+        on_text(text)
+        return {"prompt_tokens": tokens, "completion_tokens": len(text.split()),
+                "length_limited": (self.length_limited_summary and
+                                   gateway.HIERARCHICAL_COMPACT_ASK.split("{words}")[0] in prompt)}
+
+
+def conversation(turns):
+    messages = [{"role": "system", "content": "You are a helpful assistant."}]
+    for i in range(turns):
+        messages.append({"role": "user", "content": f"Topic {i}: " + "lorem ipsum " * 40})
+        messages.append({"role": "assistant", "content": f"Reply {i}: " + "noted " * 40})
+    messages.append({"role": "user", "content": "What was the last topic?"})
+    return messages
+
+
+class HierarchicalContextHTTPTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.env = patch.dict(os.environ, {"COLI_CONTEXT_DB": str(Path(self.tmp.name) / "context.db")})
+        self.env.start()
+        self.addCleanup(self.env.stop)
+        self.old_arch = gateway.ARCH
+        self.old_flavor = gateway.CHAT_FLAVOR
+        gateway.ARCH = "glm"
+        gateway.CHAT_FLAVOR = None
+        self.addCleanup(setattr, gateway, "CHAT_FLAVOR", self.old_flavor)
+        self.addCleanup(setattr, gateway, "ARCH", self.old_arch)
+        self.engine = ContextEngine()
+        self.server = gateway.APIServer(("127.0.0.1", 0), self.engine, "test-model", "secret", 32)
+        self.server.context_limit = CAPACITY
+        self.server.tokens_per_char = 0.25
+        self.thread = threading.Thread(target=self.server.serve_forever, args=(0.01,), daemon=True)
+        self.thread.start()
+        self.addCleanup(self.thread.join, timeout=2)
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        self.addCleanup(self.server.scheduler.close)
+        self.base = f"http://127.0.0.1:{self.server.server_port}"
+
+    def request(self, method, path, body=None):
+        data = json.dumps(body).encode() if body is not None else None
+        request = urllib.request.Request(
+            self.base + path, data=data, method=method,
+            headers={"Authorization": "Bearer secret", "Content-Type": "application/json"})
+        with urllib.request.urlopen(request, timeout=5) as response:
+            return response.status, dict(response.headers), json.loads(response.read())
+
+    def chat(self, session_id, messages, revision=0, stream=False):
+        return self.request("POST", "/v1/chat/completions", {
+            "model": "test-model", "messages": messages, "max_tokens": 16,
+            "stream": stream, "context_compaction": "hierarchical",
+            "context_session": {"id": session_id, "branch": "main", "revision": revision}})
+
+    def test_hierarchical_followup_and_exact_recovery(self):
+        _status, headers, reply = self.chat("persist", conversation(6))
+        compaction = reply["compaction"]
+        self.assertEqual(compaction["mode"], "hierarchical")
+        self.assertEqual(headers["x-colibri-compacted-messages"],
+                         str(compaction["summarized_messages"]))
+        self.assertTrue(compaction["blocks"])
+        self.assertEqual(compaction["active_tokens"], reply["usage"]["prompt_tokens"])
+        _status, _headers, retry = self.chat("persist", conversation(6), 0)
+        original_blocks = {block["id"]: block["summary"] for block in compaction["blocks"]}
+        retry_blocks = {block["id"]: block["summary"] for block in retry["compaction"]["blocks"]}
+        self.assertEqual(len(retry_blocks), len(retry["compaction"]["blocks"]))
+        for block_id, summary in original_blocks.items():
+            self.assertEqual(retry_blocks[block_id], summary)
+
+        messages = conversation(6) + [
+            {"role": "assistant", "content": "Noted, turn answered."},
+            {"role": "user", "content": "And the one before?"}]
+        _status, _headers, followup = self.chat("persist", messages, compaction["revision"])
+        previous = {block["id"]: block["summary"] for block in compaction["blocks"]}
+        retained = {block["id"]: block["summary"] for block in followup["compaction"]["blocks"]}
+        for block_id, summary in previous.items():
+            self.assertEqual(retained[block_id], summary)
+
+        block = compaction["blocks"][0]
+        _status, _headers, recovered = self.request("POST", "/v1/context/recovery", {
+            "model": "test-model", "context_session": {"id": "persist", "branch": "main"},
+            "block_id": block["id"], "limit": 2})
+        self.assertEqual(recovered["messages"][0]["message"]["content"], conversation(6)[1]["content"])
+        recovery_body = {
+            "model": "test-model", "context_session": {"id": "persist", "branch": "main"},
+            "block_id": block["id"], "limit": 1, "max_chars": 32}
+        _status, _headers, first_page = self.request("POST", "/v1/context/recovery", recovery_body)
+        self.assertTrue(first_page["messages"][0]["content_truncated"])
+        recovery_body["char_offset"] = first_page["next_char_offset"]
+        _status, _headers, next_page = self.request("POST", "/v1/context/recovery", recovery_body)
+        self.assertGreater(next_page["returned_chars"], 0)
+        _status, _headers, found = self.request(
+            "GET", "/v1/context/sessions/persist/search?q=Topic+0&branch=main")
+        self.assertTrue(found["results"])
+
+    def test_no_system_history_compacts_with_a_strict_leading_role_template(self):
+        gateway.CHAT_FLAVOR = "mistral_large4"
+        _status, _headers, reply = self.chat("no-system", conversation(6)[1:])
+        self.assertTrue(reply["compaction"]["blocks"])
+        self.assertEqual(reply["choices"][0]["message"]["content"], "Noted, turn answered.")
+
+    def test_summary_ignores_forced_client_tools(self):
+        _status, _headers, reply = self.request("POST", "/v1/chat/completions", {
+            "model": "test-model", "messages": conversation(6), "max_tokens": 16,
+            "context_compaction": "hierarchical",
+            "context_session": {"id": "tools", "branch": "main", "revision": 0},
+            "tools": [{"type": "function", "function": {
+                "name": "forced_side_effect", "description": "must not run during summary",
+                "parameters": {"type": "object", "properties": {}, "required": []}}}],
+            "tool_choice": "required"})
+        self.assertTrue(reply["compaction"]["blocks"])
+        summary_prompts = [p for p in self.engine.prompts if "Summarize only" in p]
+        self.assertTrue(summary_prompts)
+        self.assertFalse(any("forced_side_effect" in p for p in summary_prompts))
+
+    def test_truncated_summary_rolls_back_the_unserved_request(self):
+        self.engine.length_limited_summary = True
+        with self.assertRaises(urllib.error.HTTPError) as caught:
+            self.chat("truncated", conversation(6))
+        self.addCleanup(caught.exception.close)
+        self.assertEqual(caught.exception.code, 400)
+        self.engine.length_limited_summary = False
+        _status, _headers, reply = self.chat("truncated", [{"role": "user", "content": "corrected"}])
+        self.assertEqual(reply["compaction"]["revision"], 1)
+        self.assertEqual(reply["compaction"]["blocks"], [])
+
+    def test_invalid_request_does_not_mutate_the_branch(self):
+        body = {"model": "test-model", "messages": [{"role": "user", "content": "bad"}],
+                "stream": "yes", "context_compaction": "hierarchical",
+                "context_session": {"id": "invalid", "branch": "main", "revision": 0}}
+        with self.assertRaises(urllib.error.HTTPError) as caught:
+            self.request("POST", "/v1/chat/completions", body)
+        self.addCleanup(caught.exception.close)
+        self.assertEqual(caught.exception.code, 400)
+        _status, _headers, reply = self.chat("invalid", [{"role": "user", "content": "corrected"}])
+        self.assertEqual(reply["compaction"]["revision"], 1)
+        self.assertEqual(reply["compaction"]["blocks"], [])
+
+    def test_empty_summary_rolls_back_the_unserved_request(self):
+        self.engine.empty_summary = True
+        with self.assertRaises(urllib.error.HTTPError) as caught:
+            self.chat("empty", conversation(6))
+        self.addCleanup(caught.exception.close)
+        self.assertEqual(caught.exception.code, 400)
+        self.engine.empty_summary = False
+        _status, _headers, reply = self.chat("empty", [{"role": "user", "content": "corrected"}])
+        self.assertEqual(reply["compaction"]["revision"], 1)
+        self.assertEqual(reply["compaction"]["blocks"], [])
+
+    def test_stream_commit_suppresses_rollback(self):
+        self.engine.fail_after_accept = True
+        request = urllib.request.Request(
+            self.base + "/v1/chat/completions",
+            data=json.dumps({"model": "test-model", "stream": True,
+                             "messages": [{"role": "user", "content": "keep this turn"}],
+                             "context_compaction": "hierarchical",
+                             "context_session": {"id": "committed", "branch": "main",
+                                                 "revision": 0}}).encode(),
+            headers={"Authorization": "Bearer secret", "Content-Type": "application/json"})
+        with urllib.request.urlopen(request, timeout=5) as response:
+            self.assertEqual(response.status, 200)
+            response.read()
+        _status, _headers, state = self.request(
+            "GET", "/v1/context/sessions/committed/blocks?branch=main")
+        self.assertEqual(state["revision"], 1)
+
+    def test_streaming_conflict_and_delete(self):
+        request = urllib.request.Request(
+            self.base + "/v1/chat/completions",
+            data=json.dumps({"model": "test-model", "messages": conversation(6),
+                             "max_tokens": 16, "stream": True,
+                             "context_compaction": "hierarchical",
+                             "context_session": {"id": "stream", "branch": "main",
+                                                 "revision": 0}}).encode(),
+            headers={"Authorization": "Bearer secret", "Content-Type": "application/json"})
+        with urllib.request.urlopen(request, timeout=5) as response:
+            events = [json.loads(line[6:]) for line in response.read().decode().splitlines()
+                      if line.startswith("data: ") and line != "data: [DONE]"]
+        mark = next(event for event in events if "compaction" in event)
+        first_text = next(i for i, event in enumerate(events)
+                          if any(c.get("delta", {}).get("content") for c in event["choices"]))
+        self.assertLess(events.index(mark), first_text)
+        self.assertEqual(mark["compaction"]["mode"], "hierarchical")
+        revision = mark["compaction"]["revision"]
+
+        edited = conversation(6)
+        edited[1] = {"role": "user", "content": "edited"}
+        with self.assertRaises(urllib.error.HTTPError) as caught:
+            self.chat("stream", edited, revision)
+        self.addCleanup(caught.exception.close)
+        self.assertEqual(caught.exception.code, 409)
+        self.assertEqual(json.load(caught.exception)["error"]["code"], "context_revision_conflict")
+
+        _status, _headers, deleted = self.request(
+            "DELETE", "/v1/context/sessions/stream?branch=main")
+        self.assertTrue(deleted["deleted"])
+        with self.assertRaises(urllib.error.HTTPError) as caught:
+            self.request("GET", "/v1/context/sessions/stream/blocks?branch=main")
+        self.addCleanup(caught.exception.close)
+        self.assertEqual(caught.exception.code, 404)
+
+
+if __name__ == "__main__":
+    unittest.main()
