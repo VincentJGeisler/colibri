@@ -752,6 +752,7 @@ Opt in with the extension fields `context_compaction: "hierarchical"` and
   "model": "glm-5.2-colibri",
   "messages": [...],
   "context_compaction": "hierarchical",
+  "context_selection": "deterministic",
   "context_session": {
     "id": "opaque-session-id",
     "branch": "main",
@@ -763,6 +764,21 @@ Opt in with the extension fields `context_compaction: "hierarchical"` and
 The `context_session` object identifies the session and branch. For the first request
 in a session, `revision` may be 0 or omitted. The server returns the committed
 revision in the response; include it in subsequent requests on the same branch.
+
+**Selection mode.** The optional `context_selection` field chooses how the server
+selects which ranges to summarize: `"deterministic"` (the default) uses the server's
+own policy to select completed contiguous ranges before overflow; `"model"` asks the
+model to choose from a bounded set of engine-generated valid fold/merge candidates.
+In model mode, the engine presents candidates with IDs, coverage, token estimates, and
+short source snippets; the model responds with a single candidate ID as JSON. The
+engine revalidates the exact candidate before commit. When a candidate must be reduced
+to fit summarization, the event reports `outcome: "halved"` with `selected_start`/`selected_end`
+and `effective_start`/`effective_end` so the committed range is unambiguous. Invalid JSON,
+unknown candidate IDs, truncated responses, or unavailable model selections safely fall back to
+deterministic selection with an event and response indication. The model never chooses
+arbitrary ranges and cannot bypass protected tails, tool-call/result groups, lineage
+rules, revision checks, or context budgets. Full-model quality evaluation of model
+selection versus deterministic selection remains required.
 
 **Response metadata.** Successful hierarchical responses include a `compaction` object
 with `mode: "hierarchical"`, `session_id`, `branch`, `revision`, `summarized_messages`,

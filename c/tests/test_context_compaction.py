@@ -118,6 +118,10 @@ class CompactionPiecesTest(unittest.TestCase):
             "context_compaction": "hierarchical", "context_session": {"id": "session-1"}}),
             {"id": "session-1", "branch": "main", "revision": 0})
         self.assertIsNone(gateway.hierarchical_session({"context_compaction": "auto"}))
+        self.assertEqual(gateway.context_selection({}), "deterministic")
+        self.assertEqual(gateway.context_selection({"context_selection": "model"}), "model")
+        with self.assertRaises(gateway.APIError):
+            gateway.context_selection({"context_selection": "arbitrary"})
         with self.assertRaises(gateway.APIError):
             gateway.compaction_requested({"context_compaction": "always"})
         for session in (None, {}, {"id": ""}, {"id": "s", "revision": -1},
