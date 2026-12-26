@@ -1,6 +1,7 @@
 name: CI
 
 on:
+  workflow_dispatch:
   pull_request:
     branches: [dev, main]
   push:
@@ -29,6 +30,25 @@ jobs:
         with:
           python-version: '3.12'
       - run: make -C c check-env
+
+  hierarchical:
+    name: Hierarchical context
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Hierarchical unit, HTTP, recovery and POSIX end-to-end tests
+        run: |
+          cd c
+          python -m unittest -v \
+            tests.test_hierarchical_context \
+            tests.test_hierarchical_context_http \
+            tests.test_hierarchical_context_e2e \
+            tests.test_context_compaction \
+            tests.test_install_closure \
+            tests.test_benchmark_hierarchical
 
   engine:
     name: Engine (Linux, CPU)
@@ -74,7 +94,7 @@ jobs:
           # import. Exercise that boundary so the advertised serve path cannot
           # ship with a missing Python file.
           docker run --rm --entrypoint python3 colibri:ci -c \
-            "import openai_server; print('gateway imports')"
+            "import openai_server, hierarchical_context; print('gateway imports')"
       - name: The engine binary is in the image and is executable
         run: docker run --rm --entrypoint /app/colibri colibri:ci --help 2>&1 | head -5 || true
       - name: Lint both Dockerfiles

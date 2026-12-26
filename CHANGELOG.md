@@ -15,8 +15,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
   older blocks into higher tiers (up to tier-3), preserving original messages and source
   lineage; superseded blocks remain listed and recoverable. Optional `context_selection: "model"`
   asks the model to choose from engine-generated valid fold/merge candidates (with safe
-  fallback to deterministic on invalid/unknown/truncated responses). Existing `auto` and
-  `off` modes are unchanged.
+  fallback to deterministic on invalid/unknown/truncated responses). A repeatable
+  recall/recovery/RV32I benchmark harness covers quality, latency and resource use.
+  Existing `auto` and `off` modes are unchanged.
 
 - **Kimi K3.1 Pro** (`coli pull kimi-k3.1-pro`): the checkpoint as it ships, on the Kimi K3
   engine. K3.1 is K3's weights plus DeepSeek Sparse Attention on its 24 gated MLA layers: a

@@ -256,3 +256,24 @@ checks workload/configuration identity, keeps failed and missing cells visible,
 and reports min/median/max across rounds. It distinguishes matched artifacts from
 deployment comparisons with different weight formats. Quality, token-level latency
 and hardware telemetry require separate evidence; no performance ranking is bundled.
+
+## Hierarchical context compression
+
+`c/tools/benchmark_hierarchical.py` compares `auto`, deterministic hierarchical,
+and model-directed hierarchical modes against a running server. Use fresh
+session prefixes per experiment and separate output files:
+
+```sh
+python3 c/tools/benchmark_hierarchical.py \
+  --base-url http://127.0.0.1:8767/v1 --api-key secret \
+  --workload all --modes auto,deterministic,model --repeat 3 \
+  --context-session-prefix qwen38 --output qwen38-results.jsonl
+```
+
+Workloads cover repeated exact recall, tier merges, exact recovery and streaming,
+and a five-stage RV32I processor with a self-checking testbench. Verilog sources
+are extracted into a temporary directory and compiled/run with Icarus Verilog;
+missing simulators are reported as skipped. Each JSONL record includes timing,
+usage, active tokens, tiers, selection/fallback metadata, recall, recovery,
+scheduler state, and `nvidia-smi` usage when available. Errors and
+`not_triggered` tier results are recorded rather than hidden.
