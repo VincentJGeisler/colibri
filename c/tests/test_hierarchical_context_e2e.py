@@ -365,7 +365,7 @@ class HierarchicalContextE2E(unittest.TestCase):
     def test_9_exact_recovery(self):
         """POST /v1/context/recovery returns exact original messages."""
         # Create a session
-        messages = conversation(4)
+        messages = conversation(6)
         body = {
             "messages": messages,
             "max_tokens": 16,
@@ -392,7 +392,7 @@ class HierarchicalContextE2E(unittest.TestCase):
     def test_10_delete_session_branch(self):
         """DELETE /v1/context/sessions/{id}?branch=main deletes the branch."""
         # Create a session
-        messages = conversation(4)
+        messages = conversation(6)
         body = {
             "messages": messages,
             "max_tokens": 16,
