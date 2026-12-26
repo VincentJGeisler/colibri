@@ -91,21 +91,44 @@ class HierarchicalContextHTTPTest(unittest.TestCase):
         self.addCleanup(self.server.scheduler.close)
         self.base = f"http://127.0.0.1:{self.server.server_port}"
 
-    def request(self, method, path, body=None):
+    def request(self, method, path, body=None, headers=None):
         data = json.dumps(body).encode() if body is not None else None
         request = urllib.request.Request(
             self.base + path, data=data, method=method,
-            headers={"Authorization": "Bearer secret", "Content-Type": "application/json"})
+            headers={"Authorization": "Bearer secret", "Content-Type": "application/json",
+                     **(headers or {})})
         with urllib.request.urlopen(request, timeout=5) as response:
             return response.status, dict(response.headers), json.loads(response.read())
 
     def chat(self, session_id, messages, revision=0, stream=False, selection=None):
         body = {"model": "test-model", "messages": messages, "max_tokens": 16,
                 "stream": stream, "context_compaction": "hierarchical",
-                "context_session": {"id": session_id, "branch": "main", "revision": revision}}
+                "context_session": {"id": session_id, "branch": "main"}}
+        if revision is not None:
+            body["context_session"]["revision"] = revision
         if selection is not None:
             body["context_selection"] = selection
         return self.request("POST", "/v1/chat/completions", body)
+
+    def test_opencode_session_header_provides_identity(self):
+        body = {"model": "test-model", "messages": conversation(2), "max_tokens": 16,
+                "context_compaction": "hierarchical"}
+        status, _headers, first = self.request(
+            "POST", "/v1/chat/completions", body, {"X-OpenCode-Session-Id": "session-from-header"})
+        self.assertEqual(status, 200)
+        self.assertEqual(first["compaction"]["session_id"], "session-from-header")
+        body["messages"] += [{"role": "assistant", "content": "Noted, turn answered."},
+                             {"role": "user", "content": "Continue."}]
+        status, _headers, followup = self.request(
+            "POST", "/v1/chat/completions", body, {"X-OpenCode-Session-Id": "session-from-header"})
+        self.assertEqual(status, 200)
+        self.assertEqual(followup["compaction"]["session_id"], "session-from-header")
+
+    def test_retry_without_revision_uses_current_revision(self):
+        self.chat("optional-revision", conversation(6))
+        status, _headers, reply = self.chat("optional-revision", conversation(6), None)
+        self.assertEqual(status, 200)
+        self.assertEqual(reply["compaction"]["mode"], "hierarchical")
 
     def test_hierarchical_followup_and_exact_recovery(self):
         _status, headers, reply = self.chat("persist", conversation(6))

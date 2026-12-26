@@ -5972,7 +5972,7 @@ def hierarchical_session(body):
                        "context_session")
     session_id = session.get("id")
     branch = session.get("branch", "main")
-    revision = session.get("revision", 0)
+    revision = session.get("revision")
     if (not isinstance(session_id, str) or
             not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", session_id)):
         raise APIError(400, "`context_session.id` must be 1-128 safe characters.",
@@ -5981,7 +5981,7 @@ def hierarchical_session(body):
             not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", branch)):
         raise APIError(400, "`context_session.branch` must be 1-128 safe characters.",
                        "context_session.branch")
-    if isinstance(revision, bool) or not isinstance(revision, int) or revision < 0:
+    if revision is not None and (isinstance(revision, bool) or not isinstance(revision, int) or revision < 0):
         raise APIError(400, "`context_session.revision` must be a non-negative integer.",
                        "context_session.revision")
     return {"id": session_id, "branch": branch, "revision": revision}
@@ -10622,6 +10622,14 @@ class APIHandler(BaseHTTPRequestHandler):
         if not isinstance(messages, list) or not messages:
             raise APIError(400, "`messages` must be a non-empty array.", "messages")
         compact = compaction_requested(body)
+        if body.get("context_compaction") == "hierarchical" and "context_session" not in body:
+            session_headers = self.headers.get_all("X-OpenCode-Session-Id") or []
+            if len(session_headers) != 1:
+                raise APIError(400, "Hierarchical mode requires `context_session` or one "
+                               "`X-OpenCode-Session-Id` header.", "context_session")
+            instructions = next((message for message in messages if message.get("role") in ("system", "developer")), {})
+            branch = "main-" + hashlib.sha256(_message_canon(instructions).encode("utf-8")).hexdigest()[:16]
+            body = dict(body, context_session={"id": session_headers[0], "branch": branch})
         session = hierarchical_session(body)
         render = dict(enable_thinking=enable_thinking, reasoning_effort=reasoning_effort,
                       tools=tools, tool_choice=tool_choice, preserve_thinking=preserve_thinking)

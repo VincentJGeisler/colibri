@@ -116,7 +116,7 @@ class CompactionPiecesTest(unittest.TestCase):
         self.assertFalse(gateway.compaction_requested({}))
         self.assertEqual(gateway.hierarchical_session({
             "context_compaction": "hierarchical", "context_session": {"id": "session-1"}}),
-            {"id": "session-1", "branch": "main", "revision": 0})
+            {"id": "session-1", "branch": "main", "revision": None})
         self.assertIsNone(gateway.hierarchical_session({"context_compaction": "auto"}))
         self.assertEqual(gateway.context_selection({}), "deterministic")
         self.assertEqual(gateway.context_selection({"context_selection": "model"}), "model")
