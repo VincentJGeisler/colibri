@@ -6952,7 +6952,7 @@ static void q38cc_mg_big_free(Q38CChain *ch) {
 }
 static int q38cc_moe_group_rows(Q38CChain *ch, Model *m, int c0, int end, int rows) {
     Cfg *c = &m->c; int H = c->hidden, C = c->hc_count, K = c->topk;
-    if (!q38cc_moe_group_on() || !cc_moe_cols_ready() || end - c0 <= rows || ch->dm_fmt < 100) return 0;
+    if (!q38cc_moe_group_on() || !cc_moe_cols_lend_ready() || end - c0 <= rows || ch->dm_fmt < 100) return 0;
     /* in the arena's loan (q38cc_lend): its scratch holds mg_cap rows with 256 of down's outputs a slice, and the rows
      * left go in groups of the same size (12564 rows: three of 4096 and a chunk alone would leave that chunk its own
      * decode of every expert) */
@@ -7348,7 +7348,7 @@ static int q38cc_forward_lm_run(Model *m, Q38CChain *ch, const int *ids, int S, 
         if (cc_lost()) return -1;
         floor_rows = (seg / 2 + rows - 1) / rows * rows;
     }
-    if (q38cc_lend_on() && (S > seg || floor_rows < seg) && !q38cc_df(m) && ch->own && ch->ar_soff && !ch->lend_base && ch->dm_fmt >= 100 && cc_moe_cols_ready()) {
+    if (q38cc_lend_on() && (S > seg || floor_rows < seg) && !q38cc_df(m) && ch->own && ch->ar_soff && !ch->lend_base && ch->dm_fmt >= 100 && cc_moe_cols_lend_ready()) {
         /* half the arena, or a small one's all but the quarter GiB q38cc_lend leaves the experts: a 6 GiB card's
          * 1.09 GiB arena refused a 12564-token prompt, whose two segments then each copied their layers' experts to
          * the card and ran them a chunk's rows at a time */

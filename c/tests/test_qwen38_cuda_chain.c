@@ -629,6 +629,31 @@ static void t_ple_gate(void) {
     fcc_shutdown();
 }
 
+static int t_moe_cols_stub(CcBuf *tab, CcBuf *x, CcBuf *ids, CcBuf *w, CcBuf *hid, CcBuf *y, const CcMoe *p, int cols) {
+    (void)tab; (void)x; (void)ids; (void)w; (void)hid; (void)y; (void)p;
+    return cols > 0 ? 1 : -1;
+}
+/* Issue #4: a stale backend DLL beside a newer engine (the v2.4.0 coli_cuda.dll's table is 1008 bytes, without
+ * buf_view or moe_scratch_lend, and its moe_cols answered 0 for a scratch refusal a full card made, which the chain
+ * took for a lost device). A table shorter than this header's must send the prompt's chunks alone instead. */
+static void t_stale_backend_groups(void) {
+    const ColiCudaChainOps saved = fake_chain_table;
+    fake_chain_table.moe_cols = t_moe_cols_stub;
+    fake_chain_table.size = sizeof fake_chain_table;
+    Model m; memset(&m, 0, sizeof m);
+    m.c.layers = 1; m.c.experts = 4; m.c.topk = 10; m.c.hidden = 64; m.c.inter = 64; m.c.hc_count = 4;
+    Q38CChain ch; memset(&ch, 0, sizeof ch);
+    ch.dm_fmt = 142;
+    ch.dm_hid = cc_buf(cc_moe_hid_floats(16, 10, 256, 64, 4) * 4, CC_DEV);
+    const int g_full = ch.dm_hid ? q38cc_moe_group_rows(&ch, &m, 0, 16, 8) : 0;
+    tk(cc_moe_cols_lend_ready() && g_full == 16, "a matching backend's table: the prompt's chunks in one group");
+    fake_chain_table.size = 1008;   /* the v2.4.0 DLL's table */
+    const int g_old = q38cc_moe_group_rows(&ch, &m, 0, 16, 8);
+    tk(!cc_moe_cols_lend_ready() && g_old == 0, "an older backend's shorter table: the chunks alone, no moe_cols call");
+    cc_free(ch.mg_x); cc_free(ch.mg_y); cc_free(ch.mg_inj); cc_free(ch.mg_ids); cc_free(ch.mg_w); cc_free(ch.dm_hid);
+    fake_chain_table = saved;
+}
+
 int main(void) {
     t_ple_gate();
     t_df_policy();
@@ -636,6 +661,7 @@ int main(void) {
     t_df_rows();
     t_df_confidence();
     t_host_share();
+    t_stale_backend_groups();
     t_df_report();
     setenv("SNAP", "./qwen38_tiny_fp8", 1);
     setenv("OMP_NUM_THREADS", "2", 1);

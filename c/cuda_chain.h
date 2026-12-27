@@ -1102,6 +1102,17 @@ static inline int cc_moe_cols_ready(void) {
     const ColiCudaChainOps *t = cc_ops();
     return t && t->size >= offsetof(ColiCudaChainOps, moe_cols) + sizeof t->moe_cols && t->moe_cols;
 }
+/* 1 when the backend's operation table is the one this header describes (a DLL built from this source, or a newer
+ * one). Qwen3.8's grouped prompt experts and its arena loan need what only that backend provides: a group's rows
+ * lent as hcm_moe's scratch (moe_scratch_lend), moe_cols answering -1 (not taken) when that scratch cannot be
+ * allocated, and the loan's buffer views (buf_view). A stale backend DLL beside a newer engine (a v2.4.0
+ * coli_cuda.dll here) lacks buf_view and moe_scratch_lend, and its moe_cols answered 0 on a full card's scratch
+ * refusal, which cc_moe_cols took for a lost device (#4). Such a backend runs the prompt's chunks alone. */
+static inline int cc_chain_table_full(void) {
+    const ColiCudaChainOps *t = cc_ops();
+    return t && t->size >= sizeof(ColiCudaChainOps);
+}
+static inline int cc_moe_cols_lend_ready(void) { return cc_moe_cols_ready() && cc_chain_table_full(); }
 static inline int cc_moe_cols(CcBuf *tab, CcBuf *x, CcBuf *ids, CcBuf *w, CcBuf *hid, CcBuf *y, const CcMoe *p, int cols) {
     return cc_moe_cols_ready() ? cc_ops()->moe_cols(tab, x, ids, w, hid, y, p, cols) : -1;
 }
